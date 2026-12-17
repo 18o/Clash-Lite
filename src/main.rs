@@ -324,6 +324,9 @@ fn main() {
                         let _ = p.input.try_send(Update::Status(s.clone()));
                     }
                 }
+                if s.update_prompt && !status.update_prompt {
+                    let _ = proxy.send_event(Signal::Show);
+                }
                 status = s;
             }
             Event::UserEvent(Signal::Closed(id)) => {

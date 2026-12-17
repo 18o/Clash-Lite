@@ -375,7 +375,9 @@ impl Dashboard {
                 prefs.auto_update_check,
                 Change::AutoUpdateCheck(!prefs.auto_update_check),
             )))
-            .child(update_controls(t, &s.update));
+            .when(!s.update_prompt, |v| {
+                v.child(update_controls(t, &s.update, false))
+            });
         let base = col().gap_4().pb_6();
         if columns {
             base.flex_row()
@@ -388,7 +390,75 @@ impl Dashboard {
     }
 }
 
-fn update_controls(t: Theme, state: &crate::updater::State) -> gpui::Div {
+pub(super) fn update_modal(t: Theme, state: &crate::updater::State) -> gpui::Div {
+    use crate::updater::{Action, State};
+    let package = match state {
+        State::Available(p) | State::Ready(p) | State::Downloading { package: p, .. } => Some(p),
+        _ => None,
+    };
+    let heading = match state {
+        State::Available(_) => "发现新版本",
+        State::Downloading { .. } => "正在下载更新",
+        State::Ready(_) => "更新已就绪",
+        State::Failed(_) => "更新失败",
+        _ => "版本更新",
+    };
+    let dismiss = match state {
+        State::Downloading { .. } => "后台下载",
+        State::Available(_) => "稍后提醒",
+        _ => "关闭",
+    };
+    row()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .justify_center()
+        .bg(rgba(0x080d2070))
+        .child(
+            col()
+                .w(px(490.))
+                .max_w_full()
+                .gap_4()
+                .p_5()
+                .rounded(px(22.))
+                .shadow_lg()
+                .bg(rgb(if t.dark { 0x202127 } else { 0xffffff }))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(title(19.).child(heading))
+                        .child(t.button("hide-update", dismiss, true, |_| {
+                            send(Message::Update(Action::Dismiss))
+                        })),
+                )
+                .when_some(package, |v, p| {
+                    v.child(row().child(title(16.).child("Clash Lite")).child(
+                        t.small().text_color(rgb(t.blue)).child(format!(
+                            "v{}  →  v{}",
+                            env!("CARGO_PKG_VERSION"),
+                            p.version
+                        )),
+                    ))
+                    .child(
+                        col()
+                            .id("update-notes")
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .children(p.notes.lines().map(|line| {
+                                div()
+                                    .flex_none()
+                                    .line_height(px(22.))
+                                    .child(line.trim_start_matches("- ").to_owned())
+                            })),
+                    )
+                    .child(t.line())
+                })
+                .child(update_controls(t, state, true)),
+        )
+}
+
+fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui::Div {
     use crate::updater::{Action, State};
     let mib = |n: u64| n as f64 / 1048576.;
     let button =
@@ -404,9 +474,18 @@ fn update_controls(t: Theme, state: &crate::updater::State) -> gpui::Div {
         State::Failed(e) => e.clone(),
         State::Available(p) => {
             buttons = buttons.child(button("download-update", "下载更新", Action::Download));
-            format!("发现新版本 v{}  ·  {:.1} MiB", p.version, mib(p.size))
+            if modal {
+                format!("便携版 ZIP  ·  {:.1} MiB", mib(p.size))
+            } else {
+                format!("发现新版本 v{}  ·  {:.1} MiB", p.version, mib(p.size))
+            }
         }
-        State::Downloading { received, package } => {
+        State::Downloading {
+            received,
+            package,
+            speed,
+            port,
+        } => {
             let ratio = (*received as f32 / package.size.max(1) as f32).min(1.);
             buttons = buttons.child(button("cancel-update", "取消下载", Action::Cancel));
             details = details
@@ -432,24 +511,43 @@ fn update_controls(t: Theme, state: &crate::updater::State) -> gpui::Div {
                             mib(*received),
                             mib(package.size)
                         )))
+                        .flex_wrap()
+                        .child(t.small().child(rate(*speed)))
                         .child(
                             t.small()
                                 .text_color(rgb(t.blue))
                                 .child(format!("{:.0}%", ratio * 100.)),
                         ),
                 );
-            format!("正在下载 v{}", package.version)
+            let route = port.map_or_else(
+                || "默认网络".to_string(),
+                |port| format!("Clash Lite · 127.0.0.1:{port}"),
+            );
+            format!("v{}  ·  {route}", package.version)
         }
         State::Verifying(v) => format!("正在校验 v{v} 的 SHA-256…"),
-        State::Ready(v) => {
+        State::Ready(p) => {
             buttons = buttons.child(button("show-update", "打开文件夹", Action::Open));
-            format!("v{v} 已通过校验。退出 Clash Lite 后解压到新目录运行。")
+            format!(
+                "v{} 已通过校验。退出 Clash Lite 后解压到新目录运行。",
+                p.version
+            )
         }
     };
-    if !matches!(
-        state,
-        State::Checking | State::Downloading { .. } | State::Verifying(_)
-    ) {
+    if !modal
+        && matches!(
+            state,
+            State::Available(_) | State::Ready(_) | State::Downloading { .. }
+        )
+    {
+        buttons = buttons.child(button("update-details", "更新内容", Action::Details));
+    }
+    if (!modal || matches!(state, State::Failed(_)))
+        && !matches!(
+            state,
+            State::Checking | State::Downloading { .. } | State::Verifying(_)
+        )
+    {
         buttons = buttons.child(button("check-update", "检查更新", Action::Check));
     }
     col()

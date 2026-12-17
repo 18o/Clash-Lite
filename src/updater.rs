@@ -32,6 +32,8 @@ pub enum Action {
     Download,
     Cancel,
     Open,
+    Dismiss,
+    Details,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -45,10 +47,12 @@ pub enum State {
     Available(Package),
     Downloading {
         received: u64,
+        speed: Option<u64>,
+        port: Option<u16>,
         package: Package,
     },
     Verifying(String),
-    Ready(String),
+    Ready(Package),
     Failed(String),
 }
 
@@ -56,6 +60,7 @@ pub enum State {
 pub struct Package {
     pub version: String,
     pub size: u64,
+    pub notes: String,
     tag: String,
     sha256: String,
 }
@@ -63,6 +68,7 @@ pub struct Package {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    body: Option<String>,
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
@@ -84,6 +90,45 @@ fn filename(version: &str) -> Result<String> {
         "ClashLite-{version}-{}-{arch}.zip",
         std::env::consts::OS
     ))
+}
+
+// Show just the changelog from our release template, never render remote HTML.
+fn changelog(body: &str) -> String {
+    let heading = |line: &str| {
+        matches!(
+            line.trim_matches('#').trim().to_ascii_lowercase().as_str(),
+            "本版更新" | "更新内容" | "更新日志" | "what's new" | "changelog" | "release notes"
+        )
+    };
+    let start = body.lines().position(|l| heading(l.trim()));
+    let mut notes = String::new();
+    for line in body.lines().skip(start.map_or(0, |i| i + 1)) {
+        let line = line.trim();
+        if start.is_some() && (line.starts_with("## ") || line.starts_with("# ")) {
+            break;
+        }
+        if line.is_empty() || line.starts_with('|') || line.starts_with("<!--") {
+            continue;
+        }
+        let text = line
+            .trim_start_matches('#')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if !notes.is_empty() {
+            notes.push('\n');
+        }
+        notes.extend(text.chars().filter(|c| !c.is_control()).take(512));
+        if notes.len() >= 4096 {
+            notes.push('…');
+            break;
+        }
+    }
+    if notes.is_empty() {
+        "此版本未提供更新说明。".into()
+    } else {
+        notes
+    }
 }
 
 fn select(body: &[u8], current: &str) -> Result<State> {
@@ -116,12 +161,33 @@ fn select(body: &[u8], current: &str) -> Result<State> {
     Ok(State::Available(Package {
         version: version.to_string(),
         tag,
+        notes: changelog(release.body.as_deref().unwrap_or_default()),
         size: asset.size,
         sha256: sha256.to_ascii_lowercase(),
     }))
 }
 
+struct Meter {
+    at: Instant,
+    baseline: u64,
+    speed: Option<u64>,
+}
+impl Meter {
+    fn sample(&mut self, now: Instant, bytes: u64) -> Option<u64> {
+        let elapsed = now.duration_since(self.at);
+        if elapsed >= Duration::from_millis(600) {
+            self.speed = Some(
+                (bytes.saturating_sub(self.baseline) as f64 / elapsed.as_secs_f64()).round() as u64,
+            );
+            self.at = now;
+            self.baseline = bytes;
+        }
+        self.speed
+    }
+}
+
 struct Worker {
+    port: Option<u16>,
     repository: String,
     events: mpsc::Sender<State>,
     cancel: Arc<AtomicU8>,
@@ -131,9 +197,23 @@ impl Worker {
     // goes into the pipe, so polling cannot deadlock on a full stdout buffer.
     fn fetch(&self, url: &str, path: &Path, package: Option<&Package>) -> Result<u16> {
         let limit = package.map_or(1024 * 1024, |p| p.size);
-        let resume = package.is_some() && path.metadata().is_ok_and(|m| m.len() > 0);
+        let offset = if package.is_some() {
+            path.metadata().map_or(0, |m| m.len())
+        } else {
+            0
+        };
+        let resume = offset > 0;
         let mut cmd = crate::subscriptions::curl()?;
         cmd.arg("-q");
+        if let Some(port) = self.port {
+            // Apply the same route to the API, release and redirected CDN requests.
+            cmd.args([
+                "--proxy",
+                &format!("http://127.0.0.1:{port}"),
+                "--noproxy",
+                "localhost",
+            ]);
+        }
         if resume {
             cmd.args(["--continue-at", "-"]);
         }
@@ -176,7 +256,12 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "无法启动系统 curl。")?;
-        let mut received = 0;
+        let mut meter = Meter {
+            at: Instant::now(),
+            baseline: offset,
+            speed: None,
+        };
+        let mut previous = (offset, None);
         loop {
             let len = fs::metadata(path).map_or(0, |m| m.len());
             if self.cancel.load(Ordering::Relaxed) != 0 || len > limit {
@@ -197,12 +282,15 @@ impl Worker {
                     return Err(NETWORK);
                 }
             }
+            let speed = meter.sample(Instant::now(), len);
             if let Some(p) = package
-                && len != received
+                && previous != (len, speed)
             {
-                received = len;
+                previous = (len, speed);
                 let _ = self.events.send(State::Downloading {
-                    received,
+                    received: len,
+                    speed,
+                    port: self.port,
                     package: p.clone(),
                 });
             }
@@ -244,7 +332,7 @@ impl Worker {
                 )?;
                 if let State::Available(p) = &state {
                     if verified(&p.path(dir)?, p) {
-                        return Ok(State::Ready(p.version.clone()));
+                        return Ok(State::Ready(p.clone()));
                     }
                     // Only an earlier explicit download creates this exact identity.
                     if p.partial(dir).is_file() {
@@ -284,7 +372,7 @@ impl Worker {
             return Err("下载已暂停。");
         }
         fs::rename(part, p.path(dir)?).map_err(|_| IO)?;
-        Ok(State::Ready(p.version.clone()))
+        Ok(State::Ready(p.clone()))
     }
 
     fn transfer(&self, part: &Path, p: &Package, url: &str) -> Result<()> {
@@ -305,6 +393,8 @@ impl Worker {
             }
             let _ = self.events.send(State::Downloading {
                 received: offset.min(p.size),
+                speed: None,
+                port: self.port,
                 package: p.clone(),
             });
             let complete = if offset < p.size {
@@ -362,6 +452,8 @@ struct Job {
 }
 pub struct Manager {
     pub state: State,
+    pub prompt: bool,
+    pub port: Option<u16>,
     dir: PathBuf,
     next: Option<Instant>,
     job: Option<Job>,
@@ -370,6 +462,8 @@ impl Manager {
     pub fn new(dir: &Path, enabled: bool) -> Self {
         Self {
             state: State::Idle,
+            prompt: false,
+            port: None,
             dir: dir.join("updates"),
             next: enabled.then(|| Instant::now() + Duration::from_secs(15)),
             job: None,
@@ -396,6 +490,14 @@ impl Manager {
             loop {
                 match job.rx.try_recv() {
                     Ok(state) => {
+                        if matches!(self.state, State::Checking)
+                            && matches!(
+                                state,
+                                State::Available(_) | State::Ready(_) | State::Downloading { .. }
+                            )
+                        {
+                            self.prompt = true;
+                        }
                         self.state = state;
                         changed = true;
                     }
@@ -423,6 +525,14 @@ impl Manager {
     }
 
     pub fn command(&mut self, action: Action) {
+        if matches!(action, Action::Dismiss | Action::Details) {
+            self.prompt = matches!(action, Action::Details)
+                && matches!(
+                    self.state,
+                    State::Available(_) | State::Ready(_) | State::Downloading { .. }
+                );
+            return;
+        }
         if let Some(job) = &self.job {
             if matches!(action, Action::Cancel) {
                 job.cancel.store(DISCARD, Ordering::Relaxed);
@@ -434,6 +544,7 @@ impl Manager {
                 if self.next.is_some() {
                     self.next = Some(Instant::now() + DAY);
                 }
+                self.prompt = false;
                 self.state = State::Checking;
                 None
             }
@@ -444,6 +555,8 @@ impl Manager {
                 let package = p.clone();
                 self.state = State::Downloading {
                     received: 0,
+                    speed: None,
+                    port: self.port,
                     package: package.clone(),
                 };
                 Some(package)
@@ -458,6 +571,7 @@ impl Manager {
         let (events, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicU8::new(0));
         let worker = Worker {
+            port: self.port,
             repository: env!("CARGO_PKG_REPOSITORY").into(),
             events,
             cancel: cancel.clone(),

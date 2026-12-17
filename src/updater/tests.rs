@@ -64,6 +64,7 @@ fn mock(
     });
     (
         Worker {
+            port: None,
             repository,
             events,
             cancel: Arc::default(),
@@ -165,4 +166,85 @@ fn only_resume_matching_stable_package() {
         Ok(State::Available(_))
     ));
     server.join().unwrap();
+}
+
+#[test]
+fn release_notes_skip_download_and_install_sections() {
+    let (_, json, _) = fixture();
+    let mut info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    info["body"] = "## 下载\r\n| Windows | ZIP |\r\n## 本版更新\r\n- **测速** 提速\n- 新图标\n## 安装与升级\n其他".into();
+    let State::Available(pkg) = select(info.to_string().as_bytes(), "1.0.0").unwrap() else {
+        panic!()
+    };
+    assert_eq!(pkg.notes, "- 测速 提速\n- 新图标");
+    assert_eq!(changelog("Fixes"), "Fixes");
+    assert!(!changelog("").is_empty());
+}
+
+#[test]
+fn speed_excludes_partial_and_drops_to_zero() {
+    let at = Instant::now();
+    let mut meter = Meter {
+        at,
+        baseline: 1_000_000,
+        speed: None,
+    };
+    assert_eq!(meter.sample(at, 1_000_000), None);
+    assert_eq!(
+        meter.sample(at + Duration::from_secs(2), 1_004_000),
+        Some(2000)
+    );
+    assert_eq!(
+        meter.sample(at + Duration::from_secs(3), 1_004_000),
+        Some(0)
+    );
+}
+
+#[test]
+fn check_prompts_once_and_details_can_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Manager::new(dir.path(), false);
+    let (_, _, pkg) = fixture();
+    let (tx, rx) = mpsc::channel();
+    m.state = State::Checking;
+    m.job = Some(Job {
+        rx,
+        cancel: Arc::default(),
+        handle: thread::spawn(|| {}),
+    });
+    tx.send(State::Available(pkg.clone())).unwrap();
+    assert!(m.tick(false) && m.prompt);
+    m.command(Action::Dismiss);
+    tx.send(State::Available(pkg)).unwrap();
+    assert!(m.tick(false) && !m.prompt);
+    m.command(Action::Details);
+    assert!(m.prompt);
+}
+
+#[test]
+fn github_requests_use_selected_local_proxy() {
+    let (mut worker, _, server) = mock(vec![
+        ("403 Forbidden".into(), vec![]),
+        ("403 Forbidden".into(), vec![]),
+    ]);
+    worker.port = Some(
+        worker
+            .repository
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, pkg) = fixture();
+    assert!(worker.check(dir.path(), API).is_err());
+    assert!(
+        worker
+            .download_from(dir.path(), &pkg, "https://github.com/test.zip")
+            .is_err()
+    );
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("connect api.github.com:443 "));
+    assert!(requests[1].starts_with("connect github.com:443 "));
 }

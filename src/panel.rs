@@ -678,6 +678,12 @@ impl Render for Dashboard {
             .when_some(self.library.document.clone(), |v, doc| {
                 v.child(self.document_modal(doc, t, cx))
             })
+            .when(
+                self.state.update_prompt
+                    && self.library.document.is_none()
+                    && (!matches!(self.page, Rules | Links) || self.routing.selected.is_none()),
+                |v| v.child(settings::update_modal(t, &self.state.update)),
+            )
     }
 }
 pub fn run() {
