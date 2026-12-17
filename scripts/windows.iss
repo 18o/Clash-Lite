@@ -26,25 +26,30 @@ Filename: "{app}\clashlite.exe"; WorkingDir: "{app}"; Description: "安装完成
 
 [Code]
 var
-  DesktopBox: TNewCheckBox;
+  DesktopBox, LaunchBox: TNewCheckBox;
 
-procedure CurPageChanged(CurPageID: Integer);
+function FinishOption(Row: Integer; Caption: String): TNewCheckBox;
 var
   RowHeight: Integer;
+begin
+  RowHeight := ScaleY(24);
+  Result := TNewCheckBox.Create(WizardForm);
+  Result.Parent := WizardForm.RunList.Parent;
+  Result.SetBounds(WizardForm.RunList.Left, WizardForm.RunList.Top + Row * RowHeight,
+    WizardForm.RunList.Width, RowHeight);
+  Result.Caption := Caption;
+  Result.Checked := True;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID <> wpFinished) or WizardSilent or Assigned(DesktopBox) then Exit;
   if not WizardForm.RunList.Visible then Exit;
 
-  { Keep the native launch action, inserting the shortcut choice just above it. }
-  RowHeight := ScaleY(24);
-  DesktopBox := TNewCheckBox.Create(WizardForm);
-  DesktopBox.Parent := WizardForm.RunList.Parent;
-  DesktopBox.SetBounds(WizardForm.RunList.Left, WizardForm.RunList.Top,
-    WizardForm.RunList.Width, RowHeight);
-  DesktopBox.Caption := '创建桌面快捷方式';
-  DesktopBox.Checked := True;
-  WizardForm.RunList.Height := WizardForm.RunList.Height - RowHeight;
-  WizardForm.RunList.Top := WizardForm.RunList.Top + RowHeight;
+  { Use identical DPI-aware controls for both rows. Inno still runs the [Run] action. }
+  WizardForm.RunList.Visible := False;
+  DesktopBox := FinishOption(0, '创建桌面快捷方式');
+  LaunchBox := FinishOption(1, WizardForm.RunList.Items[0]);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -54,6 +59,7 @@ begin
   Result := True;
   if CurPageID <> wpFinished then Exit;
   if not Assigned(DesktopBox) then Exit;
+  WizardForm.RunList.Checked[0] := LaunchBox.Checked;
   if not DesktopBox.Checked then Exit;
   Link := ExpandConstant('{userdesktop}\Clash Lite.lnk');
   if FileExists(Link) then Exit;
