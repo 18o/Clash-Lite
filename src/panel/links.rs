@@ -27,6 +27,7 @@ impl Metric {
 #[derive(Default)]
 pub(super) struct Connections {
     pub token: u64,
+    pub paused: bool,
     requested: Option<Instant>,
     sampled: Option<Instant>,
     error: Option<String>,
@@ -91,7 +92,16 @@ impl Connections {
                 .set_offset(Default::default());
         }
     }
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        // Invalidate any snapshot still in flight.
+        self.token = self.token.wrapping_add(1);
+        self.requested = None;
+    }
     pub fn request(&mut self) {
+        if self.paused {
+            return;
+        }
         if self
             .requested
             .is_none_or(|last| last.elapsed() >= Duration::from_millis(800))
@@ -328,16 +338,37 @@ impl Dashboard {
                     .flex_wrap()
                     .child(title(15.).child(summary))
                     .child(self.app_search(t, cx))
-                    .child(
-                        t.small()
-                            .text_color(rgb(t.blue))
-                            .child(format!("↓  {}", rate(self.state.rate.map(|r| r.down)))),
-                    )
-                    .child(
-                        t.small()
-                            .text_color(rgb(t.mint))
-                            .child(format!("↑  {}", rate(self.state.rate.map(|r| r.up)))),
-                    ),
+                    .when(running, |v| {
+                        v.child(
+                            subscriptions::button(
+                                t,
+                                if self.links.paused {
+                                    "继续刷新"
+                                } else {
+                                    "暂停刷新"
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.links.toggle_pause();
+                                this.links.request();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(self.links.paused, |v| v.child(t.small().child("已暂停")))
+                    .when(!self.links.paused, |v| {
+                        v.child(
+                            t.small()
+                                .text_color(rgb(t.blue))
+                                .child(format!("↓  {}", rate(self.state.rate.map(|r| r.down)))),
+                        )
+                        .child(
+                            t.small()
+                                .text_color(rgb(t.mint))
+                                .child(format!("↑  {}", rate(self.state.rate.map(|r| r.up)))),
+                        )
+                    }),
             )
             .child(
                 t.card()
@@ -550,4 +581,25 @@ fn filter_and_sort_live_rows() {
     assert_eq!(state.visible, [0, 1, 2]);
     state.toggle(Metric::DownRate);
     assert!(state.sort.is_none());
+}
+
+#[test]
+fn pause_keeps_snapshot_and_blocks_requests() {
+    let mut state = Connections::default();
+    state.accept(
+        Ok(vec![Flow {
+            process: "App.exe".into(),
+            ..Default::default()
+        }]),
+        Instant::now(),
+    );
+    let before = state.token;
+    state.toggle_pause();
+    state.request();
+    assert_ne!(state.token, before);
+    assert!(state.requested.is_none());
+    state.search("app".into());
+    assert_eq!(state.visible, [0]);
+    state.toggle_pause();
+    assert!(!state.paused);
 }
