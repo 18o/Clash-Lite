@@ -140,7 +140,8 @@ impl Dashboard {
                 Some(r) if s.phase == "running" => {
                     let changed = self.sample(r);
                     match self.page {
-                        Home | Links => changed,
+                        Home => changed,
+                        Links => changed && !self.links.paused,
                         Test => first_sample,
                         _ => false,
                     }
@@ -236,6 +237,11 @@ impl Dashboard {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if let Some(host) = site_icons::process_brand(name, path)
+            && let Some(mark) = self.site_icons.get(host, 19.)
+        {
+            return mark.into_any_element();
+        }
         #[cfg(windows)]
         {
             self.app_icons.element(name, path, fallback, t, cx)
@@ -678,6 +684,18 @@ impl Render for Dashboard {
             .when_some(self.library.document.clone(), |v, doc| {
                 v.child(self.document_modal(doc, t, cx))
             })
+            .when(
+                self.state.update_prompt
+                    && self.library.document.is_none()
+                    && (!matches!(self.page, Rules | Links) || self.routing.selected.is_none()),
+                |v| {
+                    v.child(settings::update_modal(
+                        t,
+                        &self.state.update,
+                        window.viewport_size().height,
+                    ))
+                },
+            )
     }
 }
 pub fn run() {

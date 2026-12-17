@@ -13,7 +13,7 @@ fn fixture() -> (Vec<u8>, Vec<u8>, Package) {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let json = serde_json::json!({"tag_name":"v9.10.0","draft":false,"prerelease":false,
-        "assets":[{"name":filename("9.10.0").unwrap(),"size":data.len(),"digest":format!("sha256:{sha}")}]}).to_string().into_bytes();
+        "assets":[{"name":filename("9.10.0",false).unwrap(),"size":data.len(),"digest":format!("sha256:{sha}")}]}).to_string().into_bytes();
     let State::Available(p) = select(&json, "9.9.0").unwrap() else {
         panic!()
     };
@@ -55,6 +55,9 @@ fn mock(
                     .join("\n");
                 write!(stream, "HTTP/1.1 {header}\r\nConnection: close\r\n\r\n").unwrap();
                 let _ = stream.write_all(&body);
+                if header.contains("X-Test-Stall") {
+                    thread::sleep(Duration::from_secs(10));
+                }
                 if body.len() == 131072 {
                     thread::sleep(Duration::from_millis(650));
                 }
@@ -64,6 +67,7 @@ fn mock(
     });
     (
         Worker {
+            port: None,
             repository,
             events,
             cancel: Arc::default(),
@@ -165,4 +169,248 @@ fn only_resume_matching_stable_package() {
         Ok(State::Available(_))
     ));
     server.join().unwrap();
+}
+
+#[test]
+fn release_notes_skip_download_and_install_sections() {
+    let (_, json, _) = fixture();
+    let mut info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    info["body"] = "## 下载\r\n| Windows | ZIP |\r\n## 本版更新\r\n- **测速** 提速\n- 新图标\n## 安装与升级\n其他".into();
+    let State::Available(pkg) = select(info.to_string().as_bytes(), "1.0.0").unwrap() else {
+        panic!()
+    };
+    assert_eq!(pkg.notes, "- 测速 提速\n- 新图标");
+    assert_eq!(changelog("Fixes"), "Fixes");
+    assert!(!changelog("").is_empty());
+}
+
+#[test]
+fn speed_excludes_partial_and_drops_to_zero() {
+    let at = Instant::now();
+    let mut meter = Meter {
+        at,
+        baseline: 1_000_000,
+        speed: None,
+    };
+    assert_eq!(meter.sample(at, 1_000_000), None);
+    assert_eq!(
+        meter.sample(at + Duration::from_secs(2), 1_004_000),
+        Some(2000)
+    );
+    assert_eq!(
+        meter.sample(at + Duration::from_secs(3), 1_004_000),
+        Some(0)
+    );
+}
+
+#[test]
+fn check_prompts_once_and_details_can_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Manager::new(dir.path(), false);
+    let (_, _, pkg) = fixture();
+    let (tx, rx) = mpsc::channel();
+    m.state = State::Checking;
+    m.job = Some(Job {
+        rx,
+        cancel: Arc::default(),
+        handle: thread::spawn(|| {}),
+    });
+    tx.send(State::Available(pkg.clone())).unwrap();
+    assert!(m.tick(false) && m.prompt);
+    m.command(Action::Dismiss);
+    tx.send(State::Available(pkg)).unwrap();
+    assert!(m.tick(false) && !m.prompt);
+    m.command(Action::Details);
+    assert!(m.prompt);
+}
+
+#[test]
+fn github_requests_use_selected_local_proxy() {
+    let (mut worker, _, server) = mock(vec![
+        ("403 Forbidden".into(), vec![]),
+        ("403 Forbidden".into(), vec![]),
+    ]);
+    worker.port = Some(
+        worker
+            .repository
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, pkg) = fixture();
+    assert!(worker.check(dir.path(), API).is_err());
+    assert!(
+        worker
+            .download_from(dir.path(), &pkg, "https://github.com/test.zip")
+            .is_err()
+    );
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("connect api.github.com:443 "));
+    assert!(requests[1].starts_with("connect github.com:443 "));
+}
+
+#[test]
+fn truncated_response_reconnects_at_exact_offset() {
+    let (data, _, pkg) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let n = 65536;
+    let header = format!(
+        "206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {n}-{}/{}",
+        data.len() - n,
+        data.len() - 1,
+        data.len()
+    );
+    let (worker, rx, server) = mock(vec![
+        (full(data.clone()).0, data[..n].to_vec()),
+        (header, data[n..].to_vec()),
+    ]);
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Ok(State::Ready(_))
+    ));
+    assert!(server.join().unwrap()[1].contains("range: bytes=65536-"));
+    assert!(rx.try_iter().any(|s| matches!(
+        s,
+        State::Downloading {
+            received: 65536,
+            retries: 1,
+            ..
+        }
+    )));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+}
+
+#[test]
+fn bounded_retries_leave_partial_for_later() {
+    let (data, _, pkg) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, server) = mock(vec![(full(data).0, vec![]); 3]);
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Err(INTERRUPTED)
+    ));
+    assert_eq!(server.join().unwrap().len(), 3);
+    assert!(!pkg.path(dir.path()).unwrap().exists());
+}
+
+#[test]
+#[ignore = "Downloads the current GitHub release through an explicitly provided loopback proxy"]
+fn live_update_via_proxy() {
+    let port = std::env::var("CLASHLITE_TEST_PROXY_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_ne!(port, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let (events, rx) = mpsc::channel();
+    let worker = Worker {
+        port: Some(port),
+        repository: env!("CARGO_PKG_REPOSITORY").into(),
+        events,
+        cancel: Arc::default(),
+    };
+    let path = dir.path().join("latest.json");
+    assert_eq!(worker.fetch(API, &path, None, 0, false).unwrap(), 200);
+    let State::Available(pkg) = select(&fs::read(path).unwrap(), "0.0.0").unwrap() else {
+        panic!()
+    };
+    let start = Instant::now();
+    assert!(matches!(
+        worker.download(dir.path(), &pkg).unwrap(),
+        State::Ready(_)
+    ));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+    let mut attempts = 0;
+    for s in rx.try_iter() {
+        if let State::Downloading {
+            port: route,
+            retries,
+            ..
+        } = s
+        {
+            assert_eq!(route, Some(port));
+            attempts = attempts.max(1 + retries);
+        }
+    }
+    assert!((1..=3).contains(&attempts));
+    println!(
+        "v{} bytes={} port={port} attempts={attempts} elapsed={:?}",
+        pkg.version,
+        pkg.size,
+        start.elapsed()
+    );
+}
+
+#[test]
+#[ignore = "Waits for the real curl low-speed timeout on loopback"]
+fn slow_transfer_resumes_without_losing_prefix() {
+    let (mut data, _, mut pkg) = fixture();
+    data.resize(5 * 1024 * 1024, 23);
+    pkg.size = data.len() as u64;
+    pkg.sha256 = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let n = 65536;
+    let stall = format!(
+        "200 OK\r\nContent-Length: {}\r\nX-Test-Stall: true",
+        data.len()
+    );
+    let resumed = format!(
+        "206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {n}-{}/{}",
+        data.len() - n,
+        data.len() - 1,
+        data.len()
+    );
+    let (mut worker, _, server) = mock(vec![
+        (stall, data[..n].to_vec()),
+        (resumed, data[n..].to_vec()),
+    ]);
+    worker.port = Some(1); // The loopback test transport bypasses proxies.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Ok(State::Ready(_))
+    ));
+    assert!(server.join().unwrap()[1].contains("range: bytes=65536-"));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_prefers_installer_and_rechecks_before_launch() {
+    let (_, json, zip) = fixture();
+    assert!(!zip.installer);
+    let mut release: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let mut setup = release["assets"][0].clone();
+    setup["name"] = filename("9.10.0", true).unwrap().into();
+    let data = b"MZ-test-fixture";
+    setup["size"] = data.len().into();
+    let sha: String = Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    setup["digest"] = format!("sha256:{sha}").into();
+    release["assets"].as_array_mut().unwrap().push(setup);
+    let State::Available(p) = select(release.to_string().as_bytes(), "9.9.0").unwrap() else {
+        panic!()
+    };
+    assert!(p.installer);
+    let (worker, _, server) = mock(vec![full(data.to_vec())]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = worker.download(dir.path(), &p).unwrap();
+    assert!(server.join().unwrap()[0].contains("-setup.exe"));
+    let path = p.path(dir.path()).unwrap();
+    assert!(verified(&path, &p));
+    fs::write(&path, b"MZ-test-changed").unwrap();
+    let mut m = Manager::new(dir.path(), false);
+    m.dir = dir.path().to_owned();
+    m.state = state;
+    assert!(!m.install());
+    assert!(matches!(m.state, State::Failed(_)));
+    release["assets"][1]["digest"] = serde_json::Value::Null;
+    assert!(select(release.to_string().as_bytes(), "9.9.0").is_err());
 }

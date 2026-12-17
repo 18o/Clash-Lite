@@ -140,6 +140,8 @@ def package():
                      ROOT / "scripts/Concord-THIRD_PARTY_NOTICES.md"]:
             z.write(file, file.name)
         z.write(ROOT / "assets/sites/LICENSE-devicon.txt", "LICENSE-devicon.txt")
+        z.write(ROOT / "src/panel/marks/LICENSE-LobeHub.txt", "LICENSE-LobeHub.txt")
+        z.write(ROOT / "src/panel/marks/README.md", "Additional-marks.md")
         z.write(ROOT / "assets/sites/README.md", "Website-marks.md")
         if SYSTEM != "darwin":
             for file in [folder / ("clashlite" + EXE), core, *(folder / name for name, _ in GEO)]:

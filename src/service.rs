@@ -21,6 +21,8 @@ pub struct Status {
     #[serde(default)]
     pub update: Box<crate::updater::State>,
     #[serde(default)]
+    pub update_prompt: bool,
+    #[serde(default)]
     pub network: Mode,
     #[serde(default)]
     pub recovery: bool,
@@ -159,6 +161,7 @@ pub(crate) fn serve(
         let publish = |s: &Status, busy: bool, updater: &crate::updater::Manager| {
             let mut status = s.clone();
             status.library.busy = busy;
+            status.update_prompt = updater.prompt;
             (*status.update).clone_from(&updater.state);
             publish(status)
         };
@@ -176,6 +179,7 @@ pub(crate) fn serve(
                 }
                 publish(&view, pending.is_some(), &updater);
             }
+            updater.port = core.as_ref().and_then(|c| c.http_port);
             if updater.tick(files.prefs.auto_update_check) {
                 publish(&view, pending.is_some(), &updater);
             }
@@ -340,6 +344,12 @@ pub(crate) fn serve(
                     continue;
                 }
                 Message::Quit => break,
+                #[cfg(windows)]
+                Message::Update(crate::updater::Action::Install) => {
+                    if updater.install() {
+                        break;
+                    }
+                }
                 Message::Update(action) => updater.command(action),
                 Message::Pick(_) | Message::Subscription(_) => {
                     if pending.is_some() {
