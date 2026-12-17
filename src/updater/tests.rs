@@ -55,6 +55,9 @@ fn mock(
                     .join("\n");
                 write!(stream, "HTTP/1.1 {header}\r\nConnection: close\r\n\r\n").unwrap();
                 let _ = stream.write_all(&body);
+                if header.contains("X-Test-Stall") {
+                    thread::sleep(Duration::from_secs(10));
+                }
                 if body.len() == 131072 {
                     thread::sleep(Duration::from_millis(650));
                 }
@@ -247,4 +250,131 @@ fn github_requests_use_selected_local_proxy() {
     let requests = server.join().unwrap();
     assert!(requests[0].starts_with("connect api.github.com:443 "));
     assert!(requests[1].starts_with("connect github.com:443 "));
+}
+
+#[test]
+fn truncated_response_reconnects_at_exact_offset() {
+    let (data, _, pkg) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let n = 65536;
+    let header = format!(
+        "206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {n}-{}/{}",
+        data.len() - n,
+        data.len() - 1,
+        data.len()
+    );
+    let (worker, rx, server) = mock(vec![
+        (full(data.clone()).0, data[..n].to_vec()),
+        (header, data[n..].to_vec()),
+    ]);
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Ok(State::Ready(_))
+    ));
+    assert!(server.join().unwrap()[1].contains("range: bytes=65536-"));
+    assert!(rx.try_iter().any(|s| matches!(
+        s,
+        State::Downloading {
+            received: 65536,
+            retries: 1,
+            ..
+        }
+    )));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+}
+
+#[test]
+fn bounded_retries_leave_partial_for_later() {
+    let (data, _, pkg) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, server) = mock(vec![(full(data).0, vec![]); 3]);
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Err(INTERRUPTED)
+    ));
+    assert_eq!(server.join().unwrap().len(), 3);
+    assert!(!pkg.path(dir.path()).unwrap().exists());
+}
+
+#[test]
+#[ignore = "Downloads the current GitHub release through an explicitly provided loopback proxy"]
+fn live_update_via_proxy() {
+    let port = std::env::var("CLASHLITE_TEST_PROXY_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_ne!(port, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let (events, rx) = mpsc::channel();
+    let worker = Worker {
+        port: Some(port),
+        repository: env!("CARGO_PKG_REPOSITORY").into(),
+        events,
+        cancel: Arc::default(),
+    };
+    let path = dir.path().join("latest.json");
+    assert_eq!(worker.fetch(API, &path, None, 0, false).unwrap(), 200);
+    let State::Available(pkg) = select(&fs::read(path).unwrap(), "0.0.0").unwrap() else {
+        panic!()
+    };
+    let start = Instant::now();
+    assert!(matches!(
+        worker.download(dir.path(), &pkg).unwrap(),
+        State::Ready(_)
+    ));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+    let mut attempts = 0;
+    for s in rx.try_iter() {
+        if let State::Downloading {
+            port: route,
+            retries,
+            ..
+        } = s
+        {
+            assert_eq!(route, Some(port));
+            attempts = attempts.max(1 + retries);
+        }
+    }
+    assert!((1..=3).contains(&attempts));
+    println!(
+        "v{} bytes={} port={port} attempts={attempts} elapsed={:?}",
+        pkg.version,
+        pkg.size,
+        start.elapsed()
+    );
+}
+
+#[test]
+#[ignore = "Waits for the real curl low-speed timeout on loopback"]
+fn slow_transfer_resumes_without_losing_prefix() {
+    let (mut data, _, mut pkg) = fixture();
+    data.resize(5 * 1024 * 1024, 23);
+    pkg.size = data.len() as u64;
+    pkg.sha256 = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let n = 65536;
+    let stall = format!(
+        "200 OK\r\nContent-Length: {}\r\nX-Test-Stall: true",
+        data.len()
+    );
+    let resumed = format!(
+        "206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {n}-{}/{}",
+        data.len() - n,
+        data.len() - 1,
+        data.len()
+    );
+    let (mut worker, _, server) = mock(vec![
+        (stall, data[..n].to_vec()),
+        (resumed, data[n..].to_vec()),
+    ]);
+    worker.port = Some(1); // The loopback test transport bypasses proxies.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        worker.download(dir.path(), &pkg),
+        Ok(State::Ready(_))
+    ));
+    assert!(server.join().unwrap()[1].contains("range: bytes=65536-"));
+    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
 }

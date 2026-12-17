@@ -484,6 +484,7 @@ fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui
             received,
             package,
             speed,
+            retries,
             port,
         } => {
             let ratio = (*received as f32 / package.size.max(1) as f32).min(1.);
@@ -523,7 +524,11 @@ fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui
                 || "默认网络".to_string(),
                 |port| format!("Clash Lite · 127.0.0.1:{port}"),
             );
-            format!("v{}  ·  {route}", package.version)
+            if *retries > 0 {
+                format!("{route}  ·  已重连 {retries} 次")
+            } else {
+                format!("v{}  ·  {route}", package.version)
+            }
         }
         State::Verifying(v) => format!("正在校验 v{v} 的 SHA-256…"),
         State::Ready(p) => {

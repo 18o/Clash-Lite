@@ -18,6 +18,7 @@ use std::{
 const API: &str = "https://api.github.com/repos/ershisiqiaomingyue/Clash-Lite/releases/latest";
 const DISCARD: u8 = 1;
 const EXIT: u8 = 2;
+const INTERRUPTED: &str = "下载连接中断，请重试以继续下载。";
 const RANGE: &str = "服务器不支持续传。";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const DAY: Duration = Duration::from_secs(86400);
@@ -48,6 +49,8 @@ pub enum State {
     Downloading {
         received: u64,
         speed: Option<u64>,
+        #[serde(default)]
+        retries: u8,
         port: Option<u16>,
         package: Package,
     },
@@ -195,7 +198,14 @@ struct Worker {
 impl Worker {
     // Curl writes directly to a private staging file. Only the HTTP status
     // goes into the pipe, so polling cannot deadlock on a full stdout buffer.
-    fn fetch(&self, url: &str, path: &Path, package: Option<&Package>) -> Result<u16> {
+    fn fetch(
+        &self,
+        url: &str,
+        path: &Path,
+        package: Option<&Package>,
+        retries: u8,
+        range_supported: bool,
+    ) -> Result<u16> {
         let limit = package.map_or(1024 * 1024, |p| p.size);
         let offset = if package.is_some() {
             path.metadata().map_or(0, |m| m.len())
@@ -219,6 +229,16 @@ impl Worker {
         }
         if package.is_some() {
             cmd.arg("--fail");
+            // Release assets support byte ranges. Give a slow load-balanced
+            // connection another chance without touching the user's selected node.
+            // Never abort a slow final attempt or a nearly complete transfer.
+            if range_supported
+                && self.port.is_some()
+                && retries < 2
+                && limit.saturating_sub(offset) >= 4 * 1024 * 1024
+            {
+                cmd.args(["--speed-limit", "262144", "--speed-time", "8"]);
+            }
         }
         let protocol = if cfg!(test) && url.starts_with("http://127.0.0.1:") {
             cmd.args(["--noproxy", "*"]);
@@ -290,6 +310,7 @@ impl Worker {
                 let _ = self.events.send(State::Downloading {
                     received: len,
                     speed,
+                    retries,
                     port: self.port,
                     package: p.clone(),
                 });
@@ -306,6 +327,7 @@ impl Worker {
         }
         if !output.status.success() {
             return Err(match output.status.code() {
+                Some(18 | 28 | 52 | 55 | 56 | 92) if package.is_some() => INTERRUPTED,
                 Some(23) => IO,
                 Some(63) => BAD_FILE,
                 _ => NETWORK,
@@ -322,7 +344,7 @@ impl Worker {
 
     fn check(&self, dir: &Path, api: &str) -> Result<State> {
         let tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| IO)?;
-        match self.fetch(api, tmp.path(), None)? {
+        match self.fetch(api, tmp.path(), None, 0, false)? {
             404 => Ok(State::Empty),
             403 | 429 => Err("GitHub 暂时限制了请求，请稍后重试。"),
             200 => {
@@ -385,6 +407,8 @@ impl Worker {
             }
             Err(_) => return Err(IO),
         };
+        let mut retries = 0;
+        let mut restarted = false;
         // Retry once from zero if Range is ignored, the server rejects the
         // offset, or a previously saved prefix fails the final digest.
         loop {
@@ -393,12 +417,22 @@ impl Worker {
             }
             let _ = self.events.send(State::Downloading {
                 received: offset.min(p.size),
+                retries,
                 speed: None,
                 port: self.port,
                 package: p.clone(),
             });
             let complete = if offset < p.size {
-                match self.fetch(url, part, Some(p)) {
+                match self.fetch(url, part, Some(p), retries, !restarted) {
+                    Err(INTERRUPTED) if !restarted && retries < 2 => {
+                        let meta = fs::symlink_metadata(part).map_err(|_| IO)?;
+                        if !meta.is_file() || meta.len() > p.size {
+                            return Err(BAD_FILE);
+                        }
+                        offset = meta.len();
+                        retries += 1;
+                        continue;
+                    }
                     Ok(206) if offset > 0 => true,
                     Ok(200) if offset == 0 => true,
                     Err(RANGE | BAD_FILE) if offset > 0 => false,
@@ -414,9 +448,10 @@ impl Worker {
                     return Ok(());
                 }
             }
-            if offset == 0 {
+            if offset == 0 || restarted {
                 return Err(BAD_FILE);
             }
+            restarted = true;
             fs::File::create(part).map_err(|_| IO)?;
             offset = 0;
         }
@@ -555,6 +590,7 @@ impl Manager {
                 let package = p.clone();
                 self.state = State::Downloading {
                     received: 0,
+                    retries: 0,
                     speed: None,
                     port: self.port,
                     package: package.clone(),
