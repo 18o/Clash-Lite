@@ -344,6 +344,12 @@ pub(crate) fn serve(
                     continue;
                 }
                 Message::Quit => break,
+                #[cfg(windows)]
+                Message::Update(crate::updater::Action::Install) => {
+                    if updater.install() {
+                        break;
+                    }
+                }
                 Message::Update(action) => updater.command(action),
                 Message::Pick(_) | Message::Subscription(_) => {
                     if pending.is_some() {

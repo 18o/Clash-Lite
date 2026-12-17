@@ -390,7 +390,28 @@ impl Dashboard {
     }
 }
 
-pub(super) fn update_modal(t: Theme, state: &crate::updater::State) -> gpui::Div {
+fn note_text(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let text = ["- ", "* ", "+ ", "• "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .or_else(|| {
+            let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            if rest.len() == line.len() {
+                return None;
+            }
+            rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+        })
+        .unwrap_or(line)
+        .trim();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(super) fn update_modal(
+    t: Theme,
+    state: &crate::updater::State,
+    height: gpui::Pixels,
+) -> gpui::Div {
     use crate::updater::{Action, State};
     let package = match state {
         State::Available(p) | State::Ready(p) | State::Downloading { package: p, .. } => Some(p),
@@ -399,6 +420,7 @@ pub(super) fn update_modal(t: Theme, state: &crate::updater::State) -> gpui::Div
     let heading = match state {
         State::Available(_) => "发现新版本",
         State::Downloading { .. } => "正在下载更新",
+        State::Ready(p) if p.installer => "新版已下载，是否安装？",
         State::Ready(_) => "更新已就绪",
         State::Failed(_) => "更新失败",
         _ => "版本更新",
@@ -406,6 +428,7 @@ pub(super) fn update_modal(t: Theme, state: &crate::updater::State) -> gpui::Div
     let dismiss = match state {
         State::Downloading { .. } => "后台下载",
         State::Available(_) => "稍后提醒",
+        State::Ready(p) if p.installer => "稍后安装",
         _ => "关闭",
     };
     row()
@@ -442,15 +465,30 @@ pub(super) fn update_modal(t: Theme, state: &crate::updater::State) -> gpui::Div
                     .child(
                         col()
                             .id("update-notes")
-                            .max_h(px(180.))
+                            .max_h((height - px(320.)).clamp(px(110.), px(320.)))
                             .overflow_y_scroll()
                             .gap_2()
-                            .children(p.notes.lines().map(|line| {
-                                div()
-                                    .flex_none()
-                                    .line_height(px(22.))
-                                    .child(line.trim_start_matches("- ").to_owned())
-                            })),
+                            .children(p.notes.lines().filter_map(note_text).enumerate().map(
+                                |(i, text)| {
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .w_full()
+                                        .items_start()
+                                        .gap_2()
+                                        .line_height(px(22.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(24.))
+                                                .text_right()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.blue))
+                                                .child(format!("{}.", i + 1)),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(text.to_owned()))
+                                },
+                            )),
                     )
                     .child(t.line())
                 })
@@ -474,10 +512,15 @@ fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui
         State::Failed(e) => e.clone(),
         State::Available(p) => {
             buttons = buttons.child(button("download-update", "下载更新", Action::Download));
-            if modal {
-                format!("便携版 ZIP  ·  {:.1} MiB", mib(p.size))
+            let kind = if p.installer {
+                "Windows 安装包 EXE"
             } else {
-                format!("发现新版本 v{}  ·  {:.1} MiB", p.version, mib(p.size))
+                "便携版 ZIP"
+            };
+            if modal {
+                format!("{kind}  ·  {:.1} MiB", mib(p.size))
+            } else {
+                format!("v{}  ·  {kind}  ·  {:.1} MiB", p.version, mib(p.size))
             }
         }
         State::Downloading {
@@ -531,6 +574,16 @@ fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui
             }
         }
         State::Verifying(v) => format!("正在校验 v{v} 的 SHA-256…"),
+        #[cfg(windows)]
+        State::Ready(p) if p.installer => {
+            buttons = buttons
+                .child(button("install-update", "安装新版", Action::Install))
+                .child(button("show-update", "打开文件夹", Action::Open));
+            format!(
+                "v{} 安装包已通过 SHA-256 校验。点击安装将打开安装向导并退出当前程序，代理会暂时中断。安装完成后请重新打开 Clash Lite。",
+                p.version
+            )
+        }
         State::Ready(p) => {
             buttons = buttons.child(button("show-update", "打开文件夹", Action::Open));
             format!(
@@ -574,6 +627,15 @@ fn update_controls(t: Theme, state: &crate::updater::State, modal: bool) -> gpui
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalizes_update_list_markers() {
+        let notes = "- 下载\n\n2. 分流\n* 图标\n4) 界面\n1.2.3 版本";
+        assert_eq!(
+            notes.lines().filter_map(note_text).collect::<Vec<_>>(),
+            ["下载", "分流", "图标", "界面", "1.2.3 版本"]
+        );
+    }
+
     #[test]
     fn validates_mixed_port() {
         for v in ["0", "", "65536", "-1", "http", "123456"] {

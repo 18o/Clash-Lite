@@ -682,7 +682,13 @@ impl Render for Dashboard {
                 self.state.update_prompt
                     && self.library.document.is_none()
                     && (!matches!(self.page, Rules | Links) || self.routing.selected.is_none()),
-                |v| v.child(settings::update_modal(t, &self.state.update)),
+                |v| {
+                    v.child(settings::update_modal(
+                        t,
+                        &self.state.update,
+                        window.viewport_size().height,
+                    ))
+                },
             )
     }
 }

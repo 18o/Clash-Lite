@@ -1,4 +1,4 @@
-//! GitHub Releases for the complete portable application. Never execute a download.
+//! GitHub Releases. Launch a verified Windows setup only on explicit user action.
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,6 +33,8 @@ pub enum Action {
     Download,
     Cancel,
     Open,
+    #[cfg(windows)]
+    Install,
     Dismiss,
     Details,
 }
@@ -64,6 +66,8 @@ pub struct Package {
     pub version: String,
     pub size: u64,
     pub notes: String,
+    #[serde(default)]
+    pub installer: bool,
     tag: String,
     sha256: String,
 }
@@ -83,12 +87,18 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn filename(version: &str) -> Result<String> {
+fn filename(version: &str, installer: bool) -> Result<String> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         _ => return Err("暂不支持此处理器架构。"),
     };
+    if installer {
+        if !cfg!(windows) {
+            return Err("仅支持 Windows 安装包。");
+        }
+        return Ok(format!("ClashLite-{version}-windows-{arch}-setup.exe"));
+    }
     Ok(format!(
         "ClashLite-{version}-{}-{arch}.zip",
         std::env::consts::OS
@@ -148,9 +158,15 @@ fn select(body: &[u8], current: &str) -> Result<State> {
     if !version.cmp_precedence(&parse(current)?).is_gt() {
         return Ok(State::Current);
     }
-    let name = filename(&version.to_string())?;
+    let version = version.to_string();
+    let setup = filename(&version, true).ok();
+    let installer = release
+        .assets
+        .iter()
+        .any(|a| Some(&a.name) == setup.as_ref());
+    let name = filename(&version, installer)?;
     let Some(asset) = release.assets.into_iter().find(|a| a.name == name) else {
-        return Ok(State::Missing(version.to_string()));
+        return Ok(State::Missing(version));
     };
     let sha256 = asset
         .digest
@@ -162,7 +178,8 @@ fn select(body: &[u8], current: &str) -> Result<State> {
         return Err("发布包大小异常，已阻止下载。");
     }
     Ok(State::Available(Package {
-        version: version.to_string(),
+        version,
+        installer,
         tag,
         notes: changelog(release.body.as_deref().unwrap_or_default()),
         size: asset.size,
@@ -372,7 +389,7 @@ impl Worker {
             "{}/releases/download/{}/{}",
             self.repository,
             p.tag,
-            filename(&p.version)?
+            filename(&p.version, p.installer)?
         );
         self.download_from(dir, p, &url)
     }
@@ -389,7 +406,7 @@ impl Worker {
             }
         }
         result?;
-        // Only a fully validated file gets a .zip suffix. Keep the partial on exit.
+        // Only a fully validated file gets its final extension. Keep the partial on exit.
         if self.cancel.load(Ordering::Relaxed) == EXIT {
             return Err("下载已暂停。");
         }
@@ -466,7 +483,7 @@ impl Package {
         ))
     }
     fn path(&self, dir: &Path) -> Result<PathBuf> {
-        Ok(dir.join(filename(&self.version)?))
+        Ok(dir.join(filename(&self.version, self.installer)?))
     }
 }
 
@@ -476,8 +493,42 @@ fn verified(path: &Path, p: &Package) -> bool {
         && fs::File::open(path)
             .and_then(|mut f| f.read_exact(&mut magic))
             .is_ok()
-        && magic == *b"PK\x03\x04"
+        && (if p.installer {
+            magic.starts_with(b"MZ")
+        } else {
+            magic == *b"PK\x03\x04"
+        })
         && crate::core::digest(path).is_ok_and(|hash| hash == p.sha256)
+}
+
+#[cfg(windows)]
+fn launch_setup(dir: &Path, pkg: &Package) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const INVALID: &str = "安装包缺失或已被修改，请重新检查更新。";
+    let path = pkg.path(dir)?;
+    if !pkg.installer
+        || !path.is_absolute()
+        || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+    {
+        return Err(INVALID);
+    }
+    // Block writes and replacement throughout the final hash check and process creation.
+    let _lock = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .map_err(|_| INVALID)?;
+    if !verified(&path, pkg) {
+        return Err(INVALID);
+    }
+    std::process::Command::new(&path)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法打开安装向导，请在更新目录中手动运行安装包。")?;
+    Ok(())
 }
 
 struct Job {
@@ -525,11 +576,16 @@ impl Manager {
             loop {
                 match job.rx.try_recv() {
                     Ok(state) => {
-                        if matches!(self.state, State::Checking)
+                        if (matches!(self.state, State::Checking)
                             && matches!(
                                 state,
                                 State::Available(_) | State::Ready(_) | State::Downloading { .. }
-                            )
+                            ))
+                            || (matches!(&state,State::Ready(p) if p.installer)
+                                && matches!(
+                                    self.state,
+                                    State::Downloading { .. } | State::Verifying(_)
+                                ))
                         {
                             self.prompt = true;
                         }
@@ -557,6 +613,25 @@ impl Manager {
             return true;
         }
         false
+    }
+
+    // Only a package selected by the backend can be installed. Never accept an IPC path.
+    #[cfg(windows)]
+    pub fn install(&mut self) -> bool {
+        let State::Ready(pkg) = &self.state else {
+            return false;
+        };
+        if !pkg.installer {
+            return false;
+        }
+        match launch_setup(&self.dir, pkg) {
+            Ok(()) => true,
+            Err(err) => {
+                self.state = State::Failed(err.into());
+                self.prompt = true;
+                false
+            }
+        }
     }
 
     pub fn command(&mut self, action: Action) {

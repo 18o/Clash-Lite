@@ -13,7 +13,7 @@ fn fixture() -> (Vec<u8>, Vec<u8>, Package) {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let json = serde_json::json!({"tag_name":"v9.10.0","draft":false,"prerelease":false,
-        "assets":[{"name":filename("9.10.0").unwrap(),"size":data.len(),"digest":format!("sha256:{sha}")}]}).to_string().into_bytes();
+        "assets":[{"name":filename("9.10.0",false).unwrap(),"size":data.len(),"digest":format!("sha256:{sha}")}]}).to_string().into_bytes();
     let State::Available(p) = select(&json, "9.9.0").unwrap() else {
         panic!()
     };
@@ -377,4 +377,40 @@ fn slow_transfer_resumes_without_losing_prefix() {
     ));
     assert!(server.join().unwrap()[1].contains("range: bytes=65536-"));
     assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_prefers_installer_and_rechecks_before_launch() {
+    let (_, json, zip) = fixture();
+    assert!(!zip.installer);
+    let mut release: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let mut setup = release["assets"][0].clone();
+    setup["name"] = filename("9.10.0", true).unwrap().into();
+    let data = b"MZ-test-fixture";
+    setup["size"] = data.len().into();
+    let sha: String = Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    setup["digest"] = format!("sha256:{sha}").into();
+    release["assets"].as_array_mut().unwrap().push(setup);
+    let State::Available(p) = select(release.to_string().as_bytes(), "9.9.0").unwrap() else {
+        panic!()
+    };
+    assert!(p.installer);
+    let (worker, _, server) = mock(vec![full(data.to_vec())]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = worker.download(dir.path(), &p).unwrap();
+    assert!(server.join().unwrap()[0].contains("-setup.exe"));
+    let path = p.path(dir.path()).unwrap();
+    assert!(verified(&path, &p));
+    fs::write(&path, b"MZ-test-changed").unwrap();
+    let mut m = Manager::new(dir.path(), false);
+    m.dir = dir.path().to_owned();
+    m.state = state;
+    assert!(!m.install());
+    assert!(matches!(m.state, State::Failed(_)));
+    release["assets"][1]["digest"] = serde_json::Value::Null;
+    assert!(select(release.to_string().as_bytes(), "9.9.0").is_err());
 }
