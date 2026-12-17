@@ -165,7 +165,12 @@ impl SiteIcons {
 
 fn raster(site: &Site) -> Option<Arc<RenderImage>> {
     const SIZE: u32 = 48;
-    let tree = usvg::Tree::from_data(site.svg, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(
+        site.svg,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .ok()?;
     let mut pixmap = Pixmap::new(SIZE, SIZE)?;
     let scale = SIZE as f32 / tree.size().width();
     resvg::render(
